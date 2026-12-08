@@ -1,0 +1,47 @@
+services:
+  api:
+    build: .
+    expose:
+      - 8080
+    environment:
+      REDIS_URL: "${REDIS_URL:?REDIS_URL must point to shared ecosystem Redis}"
+      WEBHOOK_CONSUMERS: "${WEBHOOK_CONSUMERS:?WEBHOOK_CONSUMERS must be set}"
+      ADMIN_API_KEY: "${ADMIN_API_KEY:-}"
+      PORT: 8080
+      LOG_LEVEL: info
+      MIDTRANS_SERVER_KEY: "${MIDTRANS_SERVER_KEY:-}"
+      MIDTRANS_SIGNATURE_SECRET_KEY: "${MIDTRANS_SIGNATURE_SECRET_KEY:-}"
+      MWPAY_OUTBOX_SECRET: "${MWPAY_OUTBOX_SECRET:-}"
+      MAX_ATTEMPTS: 5
+      RETRY_DELAY_MS: 1000
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+
+  worker:
+    build: .
+    command: ["bun", "run", "packages/worker/src/index.ts"]
+    environment:
+      REDIS_URL: "${REDIS_URL:?REDIS_URL must point to shared ecosystem Redis}"
+      WEBHOOK_CONSUMERS: "${WEBHOOK_CONSUMERS:?WEBHOOK_CONSUMERS must be set}"
+      ADMIN_API_KEY: "${ADMIN_API_KEY:-}"
+      PORT: 8080
+      LOG_LEVEL: info
+      MIDTRANS_SERVER_KEY: "${MIDTRANS_SERVER_KEY:-}"
+      MIDTRANS_SIGNATURE_SECRET_KEY: "${MIDTRANS_SIGNATURE_SECRET_KEY:-}"
+      MWPAY_OUTBOX_SECRET: "${MWPAY_OUTBOX_SECRET:-}"
+      MAX_ATTEMPTS: 5
+      RETRY_DELAY_MS: 1000
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
