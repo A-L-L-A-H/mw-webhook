@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Minimal Coolify runtime image for mw-webhook (API + worker share this image).
+# Minimal Coolify runtime image for mw-webhook (API service).
 FROM oven/bun:1.4.5-debian
 
 WORKDIR /app
@@ -22,5 +22,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD bun -e "fetch('http://127.0.0.1:8080/health').then(r=>{if(!r.ok)process.exit(1)}).catch(e=>{process.exit(1)})"
 
-# Default command: API entrypoint. The worker service overrides this command.
+# Default command: API entrypoint.
 CMD ["bun", "run", "packages/api/src/index.ts"]
