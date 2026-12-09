@@ -1,0 +1,209 @@
+name: Release (Bun / Container)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ensure-ci:
+    name: Ensure main CI checks pass before tagging
+    permissions:
+      contents: read
+      actions: write
+    runs-on: [self-hosted, linux, X64, default]
+    outputs:
+      sha: ${{ steps.get-sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Determine target commit for release tagging
+        id: get-sha
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "Using current HEAD: ${{ github.sha }}"
+
+      # Promotion (promote, sync) and Dependabot check-runs are attached to the same
+      # commit as CI, so "any check-run exists" is NOT evidence that CI ran. Key the
+      # guard on the required CI check names instead of the total count.
+      - name: Dispatch CI on main when required CI checks are absent for current HEAD
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          required='["verify (ubuntu-24.04)","verify (windows-latest)","security","docker-validate"]'
+          names="$(gh api "repos/${GH_REPO}/commits/${{ github.sha }}/check-runs" \
+            --paginate --jq '.check_runs[].name' 2>/dev/null || true)"
+          present=0
+          while IFS= read -r required_name; do
+            [ -z "$required_name" ] && continue
+            if printf '%s\n' "$names" | grep -Fxq "$required_name"; then
+              present=$((present + 1))
+            fi
+          done < <(printf '%s\n' "$required" | jq -r '.[]')
+          if [ "$present" -eq 0 ]; then
+            echo "Head ${{ github.sha }} has no required CI check-runs; dispatching ci.yml."
+            gh workflow run ci.yml --repo "$GH_REPO" --ref main
+          else
+            echo "Required CI check-runs already present (${present}); skipping duplicate dispatch."
+          fi
+
+      - name: Wait for CI checks to pass on target commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/release-await-ci.mjs \
+            --sha "${{ steps.get-sha.outputs.sha }}" \
+            --repo "$GH_REPO" \
+            --checks '["verify (ubuntu-24.04)","verify (windows-latest)","security","docker-validate"]' \
+            --timeout-seconds 1800 \
+            --grace-seconds 300 \
+            --interval-seconds 30
+
+  release-please:
+    needs: ensure-ci
+    runs-on: [self-hosted, linux, X64, default]
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 26
+
+      - name: Validate release state before release-please
+        run: node scripts/ci/check-release-state.mjs
+
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - name: Enable auto-merge on release-please PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pr_num="$(gh pr list --repo "$GH_REPO" --base main --head release-please--branches--main --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr_num" ]; then
+            gh pr merge "$pr_num" --repo "$GH_REPO" --auto --squash || true
+            echo "Auto-merge enabled for release-please PR #$pr_num"
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              pr_state="$(gh pr view "$pr_num" --repo "$GH_REPO" --json state --jq .state)"
+              if [ "$pr_state" = "MERGED" ]; then
+                echo "Release-please PR #$pr_num merged; dispatching CI and Release once."
+                gh workflow run ci.yml --repo "$GH_REPO" --ref main
+                gh workflow run release.yml --repo "$GH_REPO" --ref main
+                break
+              fi
+              sleep 10
+            done
+          fi
+
+  binaries:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: [self-hosted, linux, X64, default]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "26"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.4.5"
+      - name: Install root dependencies
+        run: bun install
+      - name: Build cross-platform binaries and SHA256SUMS
+        run: |
+          set -euo pipefail
+          bun run build
+          bun run build:bin:win
+          bun run build:bin:linux
+          bun run build:bin:mac-arm64
+          bun run build:bin:mac-x64
+          node scripts/build/checksums.mjs
+      - name: Upload binaries & checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ needs.release-please.outputs.tag_name }}" \
+            .bin/plan-taskos-win-x64.exe \
+            .bin/plan-taskos-linux-x64 \
+            .bin/plan-taskos-darwin-arm64 \
+            .bin/plan-taskos-darwin-x64 \
+            .bin/SHA256SUMS.txt \
+            --clobber
+
+  docker-publish:
+    name: Build & Publish Container Image to GHCR
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: [self-hosted, linux, X64, default]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Compute lowercase repository name for OCI registry
+        id: oci
+        shell: bash
+        run: |
+          repo_lower="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "image_base=ghcr.io/${repo_lower}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca
+
+      - name: Build and push container image
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4
+        with:
+          context: .
+          target: production
+          push: true
+          tags: |
+            ${{ steps.oci.outputs.image_base }}:${{ needs.release-please.outputs.tag_name }}
+            ${{ steps.oci.outputs.image_base }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.release-please.outputs.tag_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
